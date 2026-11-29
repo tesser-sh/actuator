@@ -36,6 +36,7 @@ export const HOST_TOKEN_TTL_S = 60;
 export const FLEET_HOST_TYPES: Record<string, { vcpus: number; memoryMiB: number; awsCentsPerHour: number }> = {
   "m8azn.metal-12xl": { vcpus: 48, memoryMiB: 192 * 1024, awsCentsPerHour: 495.504 },
   "m8a.metal-24xl": { vcpus: 96, memoryMiB: 384 * 1024, awsCentsPerHour: 584.256 },
+  "m8a.metal-48xl": { vcpus: 192, memoryMiB: 768 * 1024, awsCentsPerHour: 1168.512 },
   "r8a.metal-24xl": { vcpus: 96, memoryMiB: 768 * 1024, awsCentsPerHour: 766.848 },
   "r8a.metal-48xl": { vcpus: 192, memoryMiB: 1536 * 1024, awsCentsPerHour: 1533.696 },
 };
