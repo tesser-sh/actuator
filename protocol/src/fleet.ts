@@ -43,6 +43,8 @@ export const FLEET_HOST_TYPES: Record<string, { vcpus: number; memoryMiB: number
 
 export const HOST_MIN_FREE_BYTES = 30 * 2 ** 30;
 
+export const DEVICE_FILE_RANGE = 16 * 2 ** 20;
+
 export function vmQuotaMiB(rootMiB: number, vm: { memoryMiB: number; dataDiskGb: number | null }): number {
   return rootMiB + (vm.dataDiskGb ?? 0) * 1024 + 2 * vm.memoryMiB + 1024;
 }
