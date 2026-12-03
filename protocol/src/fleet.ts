@@ -26,6 +26,7 @@ export const WG_KEY = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
 export const WG_DOOR = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}:2[01]\d{3}$/;
 export const MAX_HOST_INDEX = 2047;
 export const MAX_SLOT = 2000;
+export const POOL_VIEWS_KEPT = 128;
 
 export function hostAddress(index: number): string {
   return `10.127.${index >> 8}.${index & 255}`;
