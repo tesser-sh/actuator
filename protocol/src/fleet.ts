@@ -23,6 +23,8 @@ export const WG_PORT = 51820;
 export const FLEET_GATEWAY = "10.128.0.1";
 export const BASE_CACHE_PORT = 14660;
 export const WG_KEY = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+export const KEM_KEY = /^[A-Za-z0-9+/]{1578}[AEIMQUYcgkosw048]=$/;
+export const KEM_CT = /^[A-Za-z0-9+/]{1450}[AEIMQUYcgkosw048]=$/;
 export const WG_DOOR = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}:2[01]\d{3}$/;
 export const MAX_HOST_INDEX = 2047;
 export const MAX_SLOT = 2000;

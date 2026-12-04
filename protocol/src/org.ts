@@ -13,8 +13,6 @@ export interface Org {
 
 export type OrgRole = "admin" | "member";
 
-export type MembershipStatus = "active" | "removed";
-
 export type MembershipKind = "human" | "service";
 
 export interface CurrentMembership {
