@@ -150,7 +150,10 @@ const hostLaunch = (config: ActuatorConfig, org: string | null, p: Payload<"RunH
     SubnetId: p.subnetId,
     SecurityGroupIds: [config.securityGroupId],
     IamInstanceProfile: { Arn: config.fleet.instanceProfileArn },
-    BlockDeviceMappings: [{ DeviceName: "/dev/sdf", Ebs: { VolumeSize: p.disk.gb, VolumeType: "gp3", Iops: p.disk.iops, Throughput: p.disk.mbps, DeleteOnTermination: true, Encrypted: true } }],
+    BlockDeviceMappings: [
+      { DeviceName: "/dev/sda1", Ebs: { VolumeType: "gp3", DeleteOnTermination: true, Encrypted: true } },
+      { DeviceName: "/dev/sdf", Ebs: { VolumeSize: p.disk.gb, VolumeType: "gp3", Iops: p.disk.iops, Throughput: p.disk.mbps, DeleteOnTermination: true, Encrypted: true } },
+    ],
     MetadataOptions: { HttpEndpoint: "enabled", HttpTokens: "required", HttpPutResponseHopLimit: 1 },
     TagSpecifications: [
       { ResourceType: "instance", Tags: tags },

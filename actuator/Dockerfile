@@ -7,4 +7,5 @@ RUN bun build --compile --minify --target=bun-linux-arm64 --define "__ACTUATOR_V
 
 FROM --platform=linux/arm64 gcr.io/distroless/base-debian12:nonroot
 COPY --from=build /actuator /actuator
+USER nonroot
 ENTRYPOINT ["/actuator"]
