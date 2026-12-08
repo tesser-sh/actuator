@@ -155,6 +155,7 @@ const hostLaunch = (config: ActuatorConfig, org: string | null, p: Payload<"RunH
       { DeviceName: "/dev/sdf", Ebs: { VolumeSize: p.disk.gb, VolumeType: "gp3", Iops: p.disk.iops, Throughput: p.disk.mbps, DeleteOnTermination: true, Encrypted: true } },
     ],
     MetadataOptions: { HttpEndpoint: "enabled", HttpTokens: "required", HttpPutResponseHopLimit: 1 },
+    ...(p.market === "spot" ? { InstanceMarketOptions: { MarketType: "spot", SpotOptions: { SpotInstanceType: "one-time", InstanceInterruptionBehavior: "terminate" } } } : {}),
     TagSpecifications: [
       { ResourceType: "instance", Tags: tags },
       { ResourceType: "volume", Tags: tags },
