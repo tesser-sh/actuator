@@ -5,7 +5,7 @@ import type { Audit } from "./audit.ts";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
-const LAUNCHES: ReadonlySet<ActuatorOp> = new Set(["RunBox", "RunHost"]);
+const LAUNCHES: ReadonlySet<ActuatorOp> = new Set(["RunBox", "RunHost", "RunParent"]);
 
 type Refusal = { readonly _tag: string; readonly message?: string | undefined };
 

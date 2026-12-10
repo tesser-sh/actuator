@@ -1,5 +1,7 @@
+import { isQuotaError, isTransientError } from "@distilled.cloud/aws/Category";
+import { makeDefault, Retry } from "@distilled.cloud/aws/Retry";
 import { AwsUnanswered, refusal, type AwsErrorClass, type AwsRefused } from "@tesser/protocol/actuator-rpc";
-import { Duration, Effect, Redacted } from "effect";
+import { Duration, Effect, Layer, Redacted } from "effect";
 
 const AWS_TIMEOUT = Duration.seconds(30);
 const UNANSWERED = new Set([
@@ -18,6 +20,11 @@ const UNANSWERED = new Set([
 ]);
 
 type Service = AwsUnanswered["service"];
+
+export const retried = (e: unknown) => isTransientError(e) && !isQuotaError(e);
+
+export const retry = Layer.succeed(Retry, (lastError) => ({ ...makeDefault(lastError), while: retried }));
+
 type Answer = { readonly _tag: string; readonly message?: string | undefined };
 
 const answered = (e: unknown): e is Answer => typeof e === "object" && e !== null && "_tag" in e && typeof e._tag === "string" && !UNANSWERED.has(e._tag) && !e._tag.includes("::");

@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@distilled.cloud/aws": "1.0.0-rc.20",
-    "@effect/platform-bun": "4.1.5",
+    "@distilled.cloud/aws": "1.0.0-rc.23",
+    "@effect/platform-bun": "4.2.1",
     "@tesser/protocol": "workspace:*",
-    "effect": "4.1.5"
+    "effect": "4.2.1"
   }
 }

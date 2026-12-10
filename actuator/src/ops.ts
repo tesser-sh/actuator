@@ -138,7 +138,7 @@ const boxLaunch = (config: ActuatorConfig, org: string, p: Payload<"RunBox">, hi
   };
 };
 
-const hostLaunch = (config: ActuatorConfig, org: string | null, p: Payload<"RunHost">): ec2.RunInstancesRequest => {
+const hostLaunch = (config: ActuatorConfig, org: string | null, p: Payload<"RunHost"> | Payload<"RunParent">): ec2.RunInstancesRequest => {
   const tags = tagList(launchTags(config, org, p.tags));
   return {
     ImageId: p.imageId,
@@ -146,7 +146,7 @@ const hostLaunch = (config: ActuatorConfig, org: string | null, p: Payload<"RunH
     MinCount: 1,
     MaxCount: 1,
     ClientToken: p.clientToken,
-    UserData: btoa(hostUserData(config, org, p.hostId, p.release, p.nitro ?? null)),
+    UserData: btoa(hostUserData(config, org, p.hostId, p.release, "nitro" in p ? p.nitro : null)),
     SubnetId: p.subnetId,
     SecurityGroupIds: [config.securityGroupId],
     IamInstanceProfile: { Arn: config.fleet.instanceProfileArn },
@@ -154,7 +154,7 @@ const hostLaunch = (config: ActuatorConfig, org: string | null, p: Payload<"RunH
       { DeviceName: "/dev/sda1", Ebs: { VolumeType: "gp3", DeleteOnTermination: true, Encrypted: true } },
       { DeviceName: "/dev/sdf", Ebs: { VolumeSize: p.disk.gb, VolumeType: "gp3", Iops: p.disk.iops, Throughput: p.disk.mbps, DeleteOnTermination: true, Encrypted: true } },
     ],
-    ...(p.nitro === undefined ? {} : { EnclaveOptions: { Enabled: true } }),
+    ...("nitro" in p ? { EnclaveOptions: { Enabled: true } } : {}),
     MetadataOptions: { HttpEndpoint: "enabled", HttpTokens: "required", HttpPutResponseHopLimit: 1 },
     ...(p.market === "spot" ? { InstanceMarketOptions: { MarketType: "spot", SpotOptions: { SpotInstanceType: "one-time", InstanceInterruptionBehavior: "terminate" } } } : {}),
     TagSpecifications: [
@@ -176,7 +176,7 @@ const volumeRequest = (org: string, p: Payload<"CreateVolume">): ec2.CreateVolum
 
 const dryCallFor =
   (config: ActuatorConfig, home: string | null) =>
-  (m: Exclude<Mutation, { readonly _tag: "RunHost" }>): Effect.Effect<unknown, unknown, AwsEnv> => {
+  (m: Exclude<Mutation, { readonly _tag: "RunHost" | "RunParent" }>): Effect.Effect<unknown, unknown, AwsEnv> => {
     switch (m._tag) {
       case "RunBox":
         return ec2.runInstances({ ...boxLaunch(config, m.orgId, m, true), DryRun: true });
@@ -254,14 +254,26 @@ export const makeOps = (config: ActuatorConfig, guard: Guard) =>
       };
 
       const dryRun = Effect.fn("Ops.dryRun")(function* (m: Mutation, org: string | null) {
-        if (m._tag === "RunBox" || m._tag === "RunHost") yield* Effect.fromResult(launchAdmitted(config.limits, yield* live(org)));
-        const call = m._tag === "RunHost" ? ec2.runInstances({ ...hostLaunch(config, org, m), DryRun: true }) : dryCall(m);
+        if (m._tag === "RunBox" || m._tag === "RunHost" || m._tag === "RunParent") yield* Effect.fromResult(launchAdmitted(config.limits, yield* live(org)));
+        const call = m._tag === "RunHost" || m._tag === "RunParent" ? ec2.runInstances({ ...hostLaunch(config, org, m), DryRun: true }) : dryCall(m);
         return yield* call.pipe(
           Effect.asVoid,
           onCode(["DryRunOperation"], () => Effect.void),
           aws("ec2", m._tag, KnownAwsErrors.DryRun),
         );
       });
+
+      const runHost = (op: "RunHost" | "RunParent", p: Payload<"RunHost"> | Payload<"RunParent">) =>
+        guard.run(op, p, p.orgId, (org) =>
+          launch(
+            org,
+            Effect.gen(function* () {
+              const out = yield* ec2.runInstances(hostLaunch(config, org, p)).pipe(aws("ec2", "RunInstances", KnownAwsErrors[op]));
+              const i = yield* firstInstance("RunInstances", out);
+              return { instanceId: i.InstanceId };
+            }),
+          ),
+        );
 
       return ActuatorRpcs.of({
         RunBox: (p) =>
@@ -280,17 +292,9 @@ export const makeOps = (config: ActuatorConfig, guard: Guard) =>
             ),
           ),
 
-        RunHost: (p) =>
-          guard.run("RunHost", p, p.orgId, (org) =>
-            launch(
-              org,
-              Effect.gen(function* () {
-                const out = yield* ec2.runInstances(hostLaunch(config, org, p)).pipe(aws("ec2", "RunInstances", KnownAwsErrors.RunHost));
-                const i = yield* firstInstance("RunInstances", out);
-                return { instanceId: i.InstanceId };
-              }),
-            ),
-          ),
+        RunHost: (p) => runHost("RunHost", p),
+
+        RunParent: (p) => runHost("RunParent", p),
 
         StopInstance: (p) =>
           guard.run("StopInstance", p, undefined, () => {
@@ -379,7 +383,7 @@ export const makeOps = (config: ActuatorConfig, guard: Guard) =>
 
         DryRun: (p) => {
           const m = p.mutation;
-          const claimed = m._tag === "RunBox" || m._tag === "RunHost" || m._tag === "CreateVolume" ? m.orgId : undefined;
+          const claimed = m._tag === "RunBox" || m._tag === "RunHost" || m._tag === "RunParent" || m._tag === "CreateVolume" ? m.orgId : undefined;
           return guard.run("DryRun", p, claimed, (org) => dryRun(m, org));
         },
 

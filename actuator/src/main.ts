@@ -7,7 +7,7 @@ import { Clock, Deferred, Duration, Effect, Exit, Fiber, Layer, Logger, Option, 
 import { FetchHttpClient } from "effect/http";
 import { OtlpLogger, OtlpSerialization, OtlpTracer } from "effect/observability";
 import { makeAudit } from "./audit.ts";
-import { aws } from "./aws.ts";
+import { aws, retry } from "./aws.ts";
 import { makeGuard } from "./guard.ts";
 import { runLink } from "./link.ts";
 import { makeOps } from "./ops.ts";
@@ -66,7 +66,7 @@ const program = Effect.gen(function* () {
   );
   const region = process.env.AWS_REGION;
   if (region !== undefined && region !== config.region) return yield* new StartFailed({ message: `this task runs in ${region}, and its config says ${config.region}` });
-  yield* serve(config, draining).pipe(Effect.provide(Layer.mergeAll(Credentials.fromContainerMetadata(), Region.of(config.region), FetchHttpClient.layer, datadog(config))));
+  yield* serve(config, draining).pipe(Effect.provide(Layer.mergeAll(Credentials.fromContainerMetadata(), Region.of(config.region), retry, FetchHttpClient.layer, datadog(config))));
 });
 
 const fiber = Effect.runFork(

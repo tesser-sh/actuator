@@ -172,6 +172,7 @@ export const refusal =
 export const KnownAwsErrors = {
   RunBox: [InsufficientInstanceCapacity, RequestLimitExceeded],
   RunHost: [InsufficientInstanceCapacity, Unsupported, RequestLimitExceeded],
+  RunParent: [InsufficientInstanceCapacity, Unsupported, RequestLimitExceeded],
   StopInstance: [IncorrectInstanceState, InvalidInstanceIDNotFound],
   StartInstance: [InsufficientInstanceCapacity],
   TagInstances: [InvalidInstanceIDNotFound],
@@ -212,8 +213,8 @@ const runHost = {
   disk: Schema.Struct({ gb: between(1, 16_384), iops: between(3000, 80_000), mbps: between(125, 2000) }),
   market: Schema.optionalKey(Schema.Literal("spot")),
   tags: Tags,
-  nitro: Schema.optionalKey(Schema.Struct({ mempoolMiB: between(512, 1 << 20) })),
 };
+const runParent = { ...runHost, nitro: Schema.Struct({ mempoolMiB: between(512, 1 << 20) }) };
 const stopInstance = { instanceId: InstanceId, how: StopHow };
 const startInstance = { instanceId: InstanceId };
 const rebootInstances = { instanceIds: some(InstanceId, MAX_IDS) };
@@ -236,6 +237,7 @@ const modifyVolume = { volumeId: VolumeId, throughputMbps: between(125, 2000), i
 const Ec2Mutation = Schema.Union([
   Schema.TaggedStruct("RunBox", runBox),
   Schema.TaggedStruct("RunHost", runHost),
+  Schema.TaggedStruct("RunParent", runParent),
   Schema.TaggedStruct("StopInstance", stopInstance),
   Schema.TaggedStruct("StartInstance", startInstance),
   Schema.TaggedStruct("RebootInstances", rebootInstances),
@@ -323,6 +325,7 @@ export class ActuatorRpcs extends RpcGroup.make(
     error: refusals(KnownAwsErrors.RunBox),
   }),
   Rpc.make("RunHost", { payload: runHost, success: Schema.Struct({ instanceId: InstanceId }), error: refusals(KnownAwsErrors.RunHost) }),
+  Rpc.make("RunParent", { payload: runParent, success: Schema.Struct({ instanceId: InstanceId }), error: refusals(KnownAwsErrors.RunParent) }),
   Rpc.make("StopInstance", { payload: stopInstance, success: Schema.Struct({ hibernating: Schema.Boolean, refused: Schema.NullOr(text(128)) }), error: refusals(KnownAwsErrors.StopInstance) }),
   Rpc.make("StartInstance", { payload: startInstance, success: Schema.Literals(["started", "not-yet"]), error: refusals(KnownAwsErrors.StartInstance) }),
   Rpc.make("RebootInstances", { payload: rebootInstances, error: Refused }),
@@ -375,6 +378,7 @@ type Retry = "safe" | "unsent-only";
 export const OPS: { readonly [K in ActuatorOp]: { readonly audit: Audit; readonly serves: Serves; readonly retry: Retry } } = {
   RunBox: { audit: "mutation", serves: "both", retry: "safe" },
   RunHost: { audit: "mutation", serves: "both", retry: "safe" },
+  RunParent: { audit: "mutation", serves: "both", retry: "safe" },
   StopInstance: { audit: "mutation", serves: "both", retry: "unsent-only" },
   StartInstance: { audit: "mutation", serves: "both", retry: "safe" },
   RebootInstances: { audit: "mutation", serves: "both", retry: "unsent-only" },
