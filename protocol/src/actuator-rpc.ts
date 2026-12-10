@@ -208,10 +208,11 @@ const runHost = {
   instanceType: InstanceType,
   subnetId: SubnetId,
   imageId: ImageId,
-  release: Schema.Struct({ hostd: HostdBuild, image: Schema.Struct({ id: pattern(/^[a-z0-9-]{1,64}$/), kernel: Sha256, root: Sha256 }) }),
+  release: Schema.Struct({ hostd: HostdBuild, image: Schema.Struct({ id: pattern(/^[a-z0-9-]{1,64}$/), kernel: Sha256, root: Sha256, bzImage: Schema.optionalKey(Sha256) }) }),
   disk: Schema.Struct({ gb: between(1, 16_384), iops: between(3000, 80_000), mbps: between(125, 2000) }),
   market: Schema.optionalKey(Schema.Literal("spot")),
   tags: Tags,
+  nitro: Schema.optionalKey(Schema.Struct({ mempoolMiB: between(512, 1 << 20) })),
 };
 const stopInstance = { instanceId: InstanceId, how: StopHow };
 const startInstance = { instanceId: InstanceId };

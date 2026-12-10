@@ -89,12 +89,13 @@ export function hostUserData(
   config: ActuatorConfig,
   orgId: string | null,
   hostId: string,
-  release: { hostd: { version: string; sha256: string }; image: { id: string; kernel: string; root: string } },
+  release: { hostd: { version: string; sha256: string }; image: { id: string; kernel: string; root: string; bzImage?: string } },
+  nitro: { mempoolMiB: number } | null = null,
 ): string {
   const bucket = config.kind === "hosted" ? config.hosts.bucket : config.snapshots.bucket;
   const imagesBucket = config.kind === "hosted" ? config.images?.buckets[config.region] : undefined;
   const reads = orgId !== null ? { orgId } : imagesBucket !== undefined ? { imagesBucket } : {};
-  return JSON.stringify({ hostId, cellUrl: config.cellUrl, bucket, ...reads, hostd: release.hostd, image: release.image });
+  return JSON.stringify({ hostId, cellUrl: config.cellUrl, bucket, ...reads, hostd: release.hostd, image: release.image, ...(nitro === null ? {} : { nitro }) });
 }
 
 interface IngressRule {

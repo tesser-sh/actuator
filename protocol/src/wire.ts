@@ -21,6 +21,11 @@ export const makeWire = Effect.fn("Wire.make")(function* (send: (frame: string) 
   let toServer: (clientId: number, msg: RpcMessage.FromClientEncoded) => Effect.Effect<void> = () => Effect.void;
   let toClient: (clientId: number, msg: RpcMessage.FromServerEncoded) => Effect.Effect<void> = () => Effect.void;
   let clients: ReadonlySet<number> = new Set();
+  const starting = new Set<number>();
+  const targets = () => {
+    for (const id of starting) if (clients.has(id)) starting.delete(id);
+    return [...clients, ...starting];
+  };
   const frame = (to: "server" | "client", m: unknown) => JSON.stringify({ to, m });
   const server = yield* RpcServer.Protocol.make((write) => {
     toServer = write;
@@ -41,7 +46,10 @@ export const makeWire = Effect.fn("Wire.make")(function* (send: (frame: string) 
     toClient = write;
     clients = ids;
     return Effect.succeed({
-      send: (_clientId: number, request: RpcMessage.FromClientEncoded) => send(frame("server", request)).pipe(Effect.mapError((err) => new RpcClientError.RpcClientError({ reason: err.reason }))),
+      send: (clientId: number, request: RpcMessage.FromClientEncoded) => {
+        if (!clients.has(clientId)) starting.add(clientId);
+        return send(frame("server", request)).pipe(Effect.mapError((err) => new RpcClientError.RpcClientError({ reason: err.reason })));
+      },
       supportsAck: false,
       supportsTransferables: false,
       codecFor: RpcSerialization.json.codecFor,
@@ -59,12 +67,12 @@ export const makeWire = Effect.fn("Wire.make")(function* (send: (frame: string) 
       const m = (parsed as { m: unknown }).m;
       if (parsed.to === "server") return Effect.as(toServer(0, m as RpcMessage.FromClientEncoded), true);
       return Effect.as(
-        Effect.forEach(clients, (id) => toClient(id, m as RpcMessage.FromServerEncoded), { discard: true }),
+        Effect.forEach(targets(), (id) => toClient(id, m as RpcMessage.FromServerEncoded), { discard: true }),
         true,
       );
     });
   const closed = (reason: Socket.SocketError["reason"]) =>
-    Effect.forEach(clients, (id) => toClient(id, { _tag: "ClientProtocolError", error: new RpcClientError.RpcClientError({ reason }) }), { discard: true }).pipe(
+    Effect.forEach(targets(), (id) => toClient(id, { _tag: "ClientProtocolError", error: new RpcClientError.RpcClientError({ reason }) }), { discard: true }).pipe(
       Effect.andThen(Queue.offer(disconnects, 0)),
     );
   return { server, client, receive, closed } satisfies Wire;

@@ -146,7 +146,7 @@ const hostLaunch = (config: ActuatorConfig, org: string | null, p: Payload<"RunH
     MinCount: 1,
     MaxCount: 1,
     ClientToken: p.clientToken,
-    UserData: btoa(hostUserData(config, org, p.hostId, p.release)),
+    UserData: btoa(hostUserData(config, org, p.hostId, p.release, p.nitro ?? null)),
     SubnetId: p.subnetId,
     SecurityGroupIds: [config.securityGroupId],
     IamInstanceProfile: { Arn: config.fleet.instanceProfileArn },
@@ -154,6 +154,7 @@ const hostLaunch = (config: ActuatorConfig, org: string | null, p: Payload<"RunH
       { DeviceName: "/dev/sda1", Ebs: { VolumeType: "gp3", DeleteOnTermination: true, Encrypted: true } },
       { DeviceName: "/dev/sdf", Ebs: { VolumeSize: p.disk.gb, VolumeType: "gp3", Iops: p.disk.iops, Throughput: p.disk.mbps, DeleteOnTermination: true, Encrypted: true } },
     ],
+    ...(p.nitro === undefined ? {} : { EnclaveOptions: { Enabled: true } }),
     MetadataOptions: { HttpEndpoint: "enabled", HttpTokens: "required", HttpPutResponseHopLimit: 1 },
     ...(p.market === "spot" ? { InstanceMarketOptions: { MarketType: "spot", SpotOptions: { SpotInstanceType: "one-time", InstanceInterruptionBehavior: "terminate" } } } : {}),
     TagSpecifications: [
