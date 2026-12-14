@@ -13,6 +13,8 @@ import {
   type ActuatorLimits,
   type ActuatorOp,
   type AuditLine,
+  type AzureActuatorConfig,
+  type AwsActuatorConfig,
   type AwsCredentials,
   type HostedConfig,
   type InstanceQuery,
@@ -20,7 +22,7 @@ import {
   type VcpuUsage,
   type VolumeQuery,
 } from "./actuator-rpc.ts";
-import { FLEET_HOST_TAG, WG_PORT } from "./fleet.ts";
+import { FLEET_HOST_TAG, WG_PORT, type HostTarget } from "./fleet.ts";
 import { MOVE_PORT_NBD, MOVE_PORT_VERDICT } from "./move.ts";
 import { chunkKey } from "./store.ts";
 
@@ -33,13 +35,15 @@ const refuse = (fence: FenceRefused["fence"], message: string) => Result.fail(ne
 
 export function served(config: ActuatorConfig, op: ActuatorOp): Result.Result<void, FenceRefused> {
   const serves = OPS[op].serves;
+  if (serves === "azure" && config.kind !== "azure") return refuse("azure-only", `${op} runs only on an Azure region's actuator`);
+  if (serves !== "azure" && config.kind === "azure") return refuse("not-on-azure", `${op} does not run on an Azure region's actuator`);
   if (serves === "hosted" && config.kind !== "hosted") return refuse("hosted-only", `${op} runs only on tesser's own hosted actuators`);
   if (serves === "selfHost" && config.kind !== "selfHost") return refuse("self-host-only", `${op} runs only on a self-hosted org's actuator`);
   return Result.succeed(undefined);
 }
 
 export function actingOrg(config: ActuatorConfig, orgId: string | null): Result.Result<string | null, FenceRefused> {
-  if (config.kind === "hosted" || orgId === config.orgId) return Result.succeed(orgId);
+  if (config.kind !== "selfHost" || orgId === config.orgId) return Result.succeed(orgId);
   return refuse("org", `this actuator serves ${config.orgId}, not ${orgId ?? "tesser's hosted fleet"}`);
 }
 
@@ -85,17 +89,25 @@ export function boxUserData(config: ActuatorConfig, orgId: string, boxId: string
   return JSON.stringify({ orgId, boxId, cellUrl: config.cellUrl });
 }
 
-export function hostUserData(
-  config: ActuatorConfig,
-  orgId: string | null,
-  hostId: string,
-  release: { hostd: { version: string; sha256: string }; image: { id: string; kernel: string; root: string; bzImage?: string } },
-  nitro: { mempoolMiB: number } | null = null,
-): string {
+export function hostUserData(config: AwsActuatorConfig, orgId: string | null, hostId: string, release: HostTarget, nitro: { mempoolMiB: number } | null = null): string {
   const bucket = config.kind === "hosted" ? config.hosts.bucket : config.snapshots.bucket;
   const imagesBucket = config.kind === "hosted" ? config.images?.buckets[config.region] : undefined;
   const reads = orgId !== null ? { orgId } : imagesBucket !== undefined ? { imagesBucket } : {};
   return JSON.stringify({ hostId, cellUrl: config.cellUrl, bucket, ...reads, hostd: release.hostd, image: release.image, ...(nitro === null ? {} : { nitro }) });
+}
+
+export function azureHostUserData(config: AzureActuatorConfig, hostId: string, release: HostTarget): string {
+  const { bzImage: _, ...image } = release.image;
+  const { clientId, roleArn, region } = config.hostStore;
+  return JSON.stringify({
+    hostId,
+    cellUrl: config.cellUrl,
+    bucket: config.hostsBucket,
+    hostd: release.hostd,
+    image,
+    azureAudience: config.audience,
+    store: { clientId, roleArn, region },
+  });
 }
 
 interface IngressRule {
@@ -158,11 +170,12 @@ export function seated(seat: ActuatorSeat, hello: ActuatorHello, identity: Verif
   const config = hello.config;
   const no = (message: string) => Result.fail(new HelloRefused({ message }));
   if (config.kind !== seat.kind) return no(`this seat takes a ${seat.kind} actuator, and this one is ${config.kind}`);
-  if (identity.accountId !== seat.accountId || config.accountId !== seat.accountId)
-    return no(`this seat is account ${seat.accountId}; the token says ${identity.accountId} and the config ${config.accountId}`);
-  if (config.region !== seat.region) return no(`this seat is ${seat.region}, and the config says ${config.region}`);
+  const [account, region, audience] = config.kind === "azure" ? [config.tenantId, config.location, config.audience] : [config.accountId, config.region, config.cellUrl];
+  if (identity.accountId !== seat.accountId || account !== seat.accountId)
+    return no(`this seat is ${config.kind === "azure" ? "tenant" : "account"} ${seat.accountId}; the token says ${identity.accountId} and the config ${account}`);
+  if (region !== seat.region) return no(`this seat is ${seat.region}, and the config says ${region}`);
   if (identity.principalArn !== seat.roleArn) return no(`this seat takes ${seat.roleArn}, and the token is ${identity.principalArn}`);
-  if (identity.audience !== config.cellUrl) return no(`the token is for ${identity.audience}, not ${config.cellUrl}`);
+  if (identity.audience !== audience) return no(`the token is for ${identity.audience}, not ${audience}`);
   if (config.kind === "selfHost" && config.orgId !== seat.orgId) return no(`this seat serves ${seat.orgId ?? "tesser's hosted orgs"}, and the config says ${config.orgId}`);
   return Result.succeed(undefined);
 }

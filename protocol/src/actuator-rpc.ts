@@ -6,9 +6,11 @@ import type { YieldableError } from "effect/Cause";
 import { Rpc, RpcGroup } from "effect/rpc";
 import { cloudTagsProblem } from "./aws.ts";
 import { AWS_REGION_RE } from "./env.ts";
-import { FLEET_HOST_TAG, HOST_ID, HostdBuild, MAX_FLEET_FILES } from "./fleet.ts";
+import { FLEET_HOST_TAG, HOST_ID, HostTarget, MAX_FLEET_FILES } from "./fleet.ts";
 import { BOX_ID_PATTERN, ORG_ID_PATTERN } from "./org.ts";
 
+export { FLEET_HOST_TAG };
+export const MIN_INSTANCE_ACTUATOR = "1.6.0";
 export const MOVE_TAG = "tesser:move";
 export const ORG_TAG = "tesser:org";
 export const STAGE_TAG = "tesser:stage";
@@ -48,10 +50,19 @@ const ZoneId = pattern(/^[a-z]{3,4}\d{1,2}-az\d{1,2}$/);
 const Day = pattern(/^\d{4}-\d{2}-\d{2}$/);
 const ObjectKey = Schema.String.check(Schema.isBetweenLength(1, 1024));
 const ParameterName = pattern(/^\/[\w.\-/]{1,1010}$/);
-const Sha256 = pattern(/^[0-9a-f]{64}$/);
 const Version = pattern(/^\d+\.\d+\.\d+$/);
 const CellUrl = Schema.String.check(Schema.isMaxLength(200), Schema.isPattern(/^https:\/\/[a-z0-9.-]+(:\d{1,5})?\/?$/));
 const Tags = Schema.Record(text(128), text(256)).check(Schema.makeFilter((t: Record<string, string>) => Object.keys(t).length <= 50));
+
+const Uuid = pattern(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+const AzureLocation = pattern(/^[a-z]+[a-z0-9]*$/);
+const ResourceGroup = pattern(/^[\w.()-]{1,90}$/);
+const SubnetResourceId = pattern(/^\/subscriptions\/[0-9a-f-]{36}\/resourceGroups\/[\w.()-]{1,90}\/providers\/Microsoft\.Network\/virtualNetworks\/[\w.-]{1,64}\/subnets\/[\w.-]{1,80}$/);
+const GalleryImage = pattern(
+  /^\/subscriptions\/[0-9a-f-]{36}\/resourceGroups\/[\w.()-]{1,90}\/providers\/Microsoft\.Compute\/galleries\/\w[\w.]{0,79}\/images\/[\w.-]{1,80}\/versions\/\d+\.\d+\.\d+$/,
+);
+const VmSize = pattern(/^Standard_\w{1,40}$/);
+const UserAssignedIdentity = pattern(/^\/subscriptions\/[0-9a-f-]{36}\/resourceGroups\/[\w.()-]{1,90}\/providers\/Microsoft\.ManagedIdentity\/userAssignedIdentities\/[\w-]{3,128}$/);
 
 const ImageSource = Schema.Union([Schema.Struct({ id: ImageId }), Schema.Struct({ owner: AccountId })]);
 
@@ -93,12 +104,29 @@ export const HostedConfig = Schema.Struct({
 });
 export type HostedConfig = typeof HostedConfig.Type;
 
-export const ActuatorConfig = Schema.Union([SelfHostConfig, HostedConfig]);
+export const AzureActuatorConfig = Schema.Struct({
+  kind: Schema.Literal("azure"),
+  cellUrl: CellUrl,
+  location: AzureLocation,
+  tenantId: Uuid,
+  subscriptionId: Uuid,
+  resourceGroup: ResourceGroup,
+  subnetResourceId: SubnetResourceId,
+  audience: pattern(/^api:\/\/[\w./-]{1,200}$/),
+  identityClientId: Schema.optionalKey(Uuid),
+  hostsBucket: Bucket,
+  hostStore: Schema.Struct({ identityId: UserAssignedIdentity, clientId: Uuid, roleArn: RoleArn, region: Region }),
+  limits: ActuatorLimits,
+});
+export type AzureActuatorConfig = typeof AzureActuatorConfig.Type;
+
+export const ActuatorConfig = Schema.Union([SelfHostConfig, HostedConfig, AzureActuatorConfig]);
 export type ActuatorConfig = typeof ActuatorConfig.Type;
+export type AwsActuatorConfig = SelfHostConfig | HostedConfig;
 export type ActuatorKind = ActuatorConfig["kind"];
 
 export const actuatorUrl = (config: ActuatorConfig) =>
-  `${config.cellUrl.replace(/\/$/, "").replace(/^https:/, "wss:")}/v1/actuator/${config.kind === "selfHost" ? config.orgId : `hosted/${config.region}`}`;
+  `${config.cellUrl.replace(/\/$/, "").replace(/^https:/, "wss:")}/v1/actuator/${config.kind === "selfHost" ? config.orgId : config.kind === "azure" ? `azure/${config.location}` : `hosted/${config.region}`}`;
 
 export const ACTUATOR_ROLE_HEADER = "x-tesser-actuator-role";
 
@@ -120,13 +148,14 @@ export const claimedActuatorRole = (header: string | null): ClaimedActuatorRole 
 export const ACTUATOR_PING = JSON.stringify({ to: "server", m: { _tag: "Ping" } });
 export const ACTUATOR_PONG = JSON.stringify({ to: "client", m: { _tag: "Pong" } });
 
-const Service = Schema.Literals(["ec2", "ssm", "s3", "servicequotas", "iam", "sts", "ce"]);
+const Service = Schema.Literals(["ec2", "ssm", "s3", "servicequotas", "iam", "sts", "ce", "arm", "entra"]);
 
 export class AwsRefused extends Schema.TaggedError<AwsRefused>()("AwsRefused", { code: Schema.String, message: Schema.String }) {}
 export class AwsUnanswered extends Schema.TaggedError<AwsUnanswered>()("AwsUnanswered", { service: Service, action: text(64), message: text(1000) }) {}
-const Fence = Schema.Literals(["instances", "not-configured", "org", "hosted-only", "self-host-only"]);
+const Fence = Schema.Literals(["instances", "not-configured", "org", "hosted-only", "self-host-only", "azure-only", "not-on-azure"]);
 export class FenceRefused extends Schema.TaggedError<FenceRefused>()("FenceRefused", { fence: Fence, message: text(1000) }) {}
 export class RateLimited extends Schema.TaggedError<RateLimited>()("RateLimited", { retryAfterMs: between(1, 3_600_000) }) {}
+export class DeadlinePassed extends Schema.TaggedError<DeadlinePassed>()("DeadlinePassed", { sendBefore: Count, at: Count }) {}
 export class HelloRefused extends Schema.TaggedError<HelloRefused>()("HelloRefused", { message: text(1000) }) {}
 
 export interface AwsErrorClass {
@@ -157,6 +186,7 @@ const refusedOnWire = Schema.Struct({ _tag: Schema.String, message: Schema.optio
 );
 
 const refusals = <const K extends readonly AwsErrorClass[]>(known: K) => Schema.Union([...known.map(answered), AwsUnanswered, FenceRefused, RateLimited, refusedOnWire]);
+const refusalsInTime = <const K extends readonly AwsErrorClass[]>(known: K) => Schema.Union([...known.map(answered), AwsUnanswered, FenceRefused, RateLimited, DeadlinePassed, refusedOnWire]);
 
 export type AwsAnswer = UnknownAwsError | { readonly _tag: string; readonly message?: string | undefined };
 
@@ -202,23 +232,41 @@ const runBox = {
   throughputMbps: Schema.NullOr(between(125, 2000)),
   tags: Tags,
 };
+const SendBefore = Schema.optionalKey(Count);
+const Operation = Schema.optionalKey(Schema.Struct({ fleetId: text(128), term: between(1, Number.MAX_SAFE_INTEGER), token: ClientToken, sendBefore: Count }));
 const runHost = {
+  operation: Operation,
+  executor: Schema.optionalKey(ActuatorConfig),
   clientToken: ClientToken,
   orgId: Schema.NullOr(OrgId),
   hostId: HostId,
   instanceType: InstanceType,
   subnetId: SubnetId,
   imageId: ImageId,
-  release: Schema.Struct({ hostd: HostdBuild, image: Schema.Struct({ id: pattern(/^[a-z0-9-]{1,64}$/), kernel: Sha256, root: Sha256, bzImage: Schema.optionalKey(Sha256) }) }),
+  release: HostTarget,
   disk: Schema.Struct({ gb: between(1, 16_384), iops: between(3000, 80_000), mbps: between(125, 2000) }),
   market: Schema.optionalKey(Schema.Literal("spot")),
   tags: Tags,
 };
 const runParent = { ...runHost, nitro: Schema.Struct({ mempoolMiB: between(512, 1 << 20) }) };
-const stopInstance = { instanceId: InstanceId, how: StopHow };
-const startInstance = { instanceId: InstanceId };
+const hostRelease = runHost.release;
+const azureRunHost = { location: AzureLocation, hostId: HostId, vmSize: VmSize, imageId: GalleryImage, release: hostRelease, tags: Tags };
+const azureHostRef = { location: AzureLocation, hostId: HostId };
+const AzureHost = Schema.Struct({
+  hostId: HostId,
+  principalId: Schema.NullOr(Uuid),
+  vmSize: Schema.NullOr(text(64)),
+  state: Schema.Literals(["pending", "running", "stopping", "stopped", "shutting-down", "terminated"]),
+  resourceGroupId: text(300),
+  launchedAt: Schema.NullOr(Count),
+  tags: Tags,
+});
+export type AzureHost = typeof AzureHost.Type;
+const OpGeneration = Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)));
+const stopInstance = { instanceId: InstanceId, how: StopHow, generation: OpGeneration };
+const startInstance = { instanceId: InstanceId, generation: OpGeneration };
 const rebootInstances = { instanceIds: some(InstanceId, MAX_IDS) };
-const terminateInstances = { instanceIds: some(InstanceId, MAX_IDS), skipOsShutdown: Schema.optionalKey(Schema.Boolean) };
+const terminateInstances = { operation: Operation, instanceIds: some(InstanceId, MAX_IDS), skipOsShutdown: Schema.optionalKey(Schema.Boolean) };
 const tagInstances = { instanceIds: some(InstanceId, MAX_IDS), tags: Tags };
 const createVolume = {
   clientToken: ClientToken,
@@ -251,6 +299,8 @@ const Ec2Mutation = Schema.Union([
 ]);
 
 const Instance = Schema.Struct({
+  clientToken: Schema.optionalKey(text(128)),
+  fleetProfile: Schema.optionalKey(ProfileArn),
   instanceId: InstanceId,
   state: InstanceState,
   instanceType: Schema.NullOr(InstanceType),
@@ -265,6 +315,7 @@ const Instance = Schema.Struct({
 });
 
 export const InstanceQuery = Schema.Struct({
+  capacity: Schema.optionalKey(Schema.Boolean),
   orgId: Schema.NullOr(OrgId),
   instanceIds: Schema.optionalKey(some(InstanceId, MAX_IDS)),
   tag: Schema.optionalKey(Schema.Struct({ key: Schema.Literals(["tesser:boxId", FLEET_HOST_TAG]), value: Schema.optionalKey(text(256)) })),
@@ -326,10 +377,14 @@ export class ActuatorRpcs extends RpcGroup.make(
   }),
   Rpc.make("RunHost", { payload: runHost, success: Schema.Struct({ instanceId: InstanceId }), error: refusals(KnownAwsErrors.RunHost) }),
   Rpc.make("RunParent", { payload: runParent, success: Schema.Struct({ instanceId: InstanceId }), error: refusals(KnownAwsErrors.RunParent) }),
-  Rpc.make("StopInstance", { payload: stopInstance, success: Schema.Struct({ hibernating: Schema.Boolean, refused: Schema.NullOr(text(128)) }), error: refusals(KnownAwsErrors.StopInstance) }),
-  Rpc.make("StartInstance", { payload: startInstance, success: Schema.Literals(["started", "not-yet"]), error: refusals(KnownAwsErrors.StartInstance) }),
+  Rpc.make("StopInstance", {
+    payload: { ...stopInstance, sendBefore: SendBefore },
+    success: Schema.Struct({ hibernating: Schema.Boolean, refused: Schema.NullOr(text(128)) }),
+    error: refusalsInTime(KnownAwsErrors.StopInstance),
+  }),
+  Rpc.make("StartInstance", { payload: { ...startInstance, sendBefore: SendBefore }, success: Schema.Literals(["started", "not-yet"]), error: refusalsInTime(KnownAwsErrors.StartInstance) }),
   Rpc.make("RebootInstances", { payload: rebootInstances, error: Refused }),
-  Rpc.make("TerminateInstances", { payload: terminateInstances, error: Refused }),
+  Rpc.make("TerminateInstances", { payload: { ...terminateInstances, sendBefore: SendBefore }, error: refusalsInTime(KnownAwsErrors.None) }),
   Rpc.make("TagInstances", { payload: tagInstances, error: refusals(KnownAwsErrors.TagInstances) }),
   Rpc.make("CreateVolume", { payload: createVolume, success: Schema.Struct({ volumeId: VolumeId }), error: Refused }),
   Rpc.make("AttachVolume", { payload: attachVolume, error: Refused }),
@@ -367,12 +422,17 @@ export class ActuatorRpcs extends RpcGroup.make(
     error: Refused,
   }),
   Rpc.make("OrgS3Credentials", { payload: { orgId: OrgId }, success: AwsCredentials, error: Refused }),
+  Rpc.make("AzureRunHost", { payload: azureRunHost, success: Schema.Struct({ principalId: Uuid }), error: Refused }),
+  Rpc.make("AzureHosts", { payload: { location: AzureLocation, hostId: Schema.optionalKey(HostId), stage: Schema.optionalKey(text(256)) }, success: most(AzureHost, MAX_LISTED), error: Refused }),
+  Rpc.make("AzureDeleteHost", { payload: azureHostRef, success: Schema.Literals(["deleted", "gone"]), error: Refused }),
+  Rpc.make("AzureStopHost", { payload: azureHostRef, error: Refused }),
+  Rpc.make("AzureStartHost", { payload: azureHostRef, success: Schema.Literals(["started", "not-yet"]), error: Refused }),
 ) {}
 
 export type ActuatorOp = RpcGroup.Rpcs<typeof ActuatorRpcs>["_tag"];
 
 export type Audit = "mutation" | "grant" | "read";
-export type Serves = "both" | "hosted" | "selfHost";
+export type Serves = "both" | "hosted" | "selfHost" | "azure";
 type Retry = "safe" | "unsent-only";
 
 export const OPS: { readonly [K in ActuatorOp]: { readonly audit: Audit; readonly serves: Serves; readonly retry: Retry } } = {
@@ -412,6 +472,11 @@ export const OPS: { readonly [K in ActuatorOp]: { readonly audit: Audit; readonl
   InstanceTypeOfferings: { audit: "read", serves: "hosted", retry: "safe" },
   ImagesCredentials: { audit: "grant", serves: "hosted", retry: "safe" },
   OrgS3Credentials: { audit: "grant", serves: "hosted", retry: "safe" },
+  AzureRunHost: { audit: "mutation", serves: "azure", retry: "safe" },
+  AzureHosts: { audit: "read", serves: "azure", retry: "safe" },
+  AzureDeleteHost: { audit: "mutation", serves: "azure", retry: "safe" },
+  AzureStopHost: { audit: "mutation", serves: "azure", retry: "safe" },
+  AzureStartHost: { audit: "mutation", serves: "azure", retry: "safe" },
 };
 
 const Refusal = Schema.Struct({ _tag: text(128), message: Schema.optionalKey(Schema.String) });
@@ -436,6 +501,8 @@ export const AuditLine = Schema.Union([
 export type AuditLine = typeof AuditLine.Type;
 
 const Hello = Schema.Struct({
+  instanceOperations: Schema.optionalKey(Schema.Boolean),
+  operationDeadlines: Schema.optionalKey(Schema.Boolean),
   version: Version,
   ops: most(text(64), 256),
   config: ActuatorConfig,

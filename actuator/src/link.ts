@@ -19,6 +19,7 @@ import { HttpClient } from "effect/http";
 import { type Rpc, RpcClient, type RpcGroup, RpcServer } from "effect/rpc";
 import { Socket } from "effect/socket";
 import { aws, plain } from "./aws.ts";
+import { azureIdentity } from "./azure.ts";
 import type { Guard } from "./guard.ts";
 
 const IDENTITY_TTL_S = 300;
@@ -46,14 +47,16 @@ const decoder = new TextDecoder();
 export const servedOps = (config: ActuatorConfig) => (Object.keys(OPS) as ActuatorOp[]).filter((op) => Result.isSuccess(served(config, op)));
 
 const identity = (config: ActuatorConfig) =>
-  sts.getWebIdentityToken({ Audience: [config.cellUrl], SigningAlgorithm: "RS256", DurationSeconds: IDENTITY_TTL_S }).pipe(
-    aws("sts", "GetWebIdentityToken", KnownAwsErrors.None),
-    Effect.flatMap((out) =>
-      out.WebIdentityToken === undefined
-        ? Effect.fail(new AwsUnanswered({ service: "sts", action: "GetWebIdentityToken", message: "GetWebIdentityToken answered without a token" }))
-        : Effect.succeed(plain(out.WebIdentityToken)),
-    ),
-  );
+  config.kind === "azure"
+    ? azureIdentity(config)(config.audience)
+    : sts.getWebIdentityToken({ Audience: [config.cellUrl], SigningAlgorithm: "RS256", DurationSeconds: IDENTITY_TTL_S }).pipe(
+        aws("sts", "GetWebIdentityToken", KnownAwsErrors.None),
+        Effect.flatMap((out) =>
+          out.WebIdentityToken === undefined
+            ? Effect.fail(new AwsUnanswered({ service: "sts", action: "GetWebIdentityToken", message: "GetWebIdentityToken answered without a token" }))
+            : Effect.succeed(plain(out.WebIdentityToken)),
+        ),
+      );
 
 const Refusal = Schema.fromJsonString(Schema.Struct({ error: Schema.Struct({ message: Schema.String }) }));
 
@@ -132,7 +135,7 @@ const session = (link: Link, greeted: () => Effect.Effect<void>) =>
 
     const talk = Effect.gen(function* () {
       const answer = yield* cell
-        .Hello({ version: link.version, ops: servedOps(config), config, identity: token.success })
+        .Hello({ version: link.version, ops: servedOps(config), ...(config.kind === "azure" ? {} : { instanceOperations: true, operationDeadlines: true }), config, identity: token.success })
         .pipe(Effect.timeoutOrElse({ duration: HELLO_TIMEOUT, orElse: () => Effect.fail({ _tag: "Timeout", message: `no answer to hello in ${Duration.format(HELLO_TIMEOUT)}` }) }), Effect.result);
       if (Result.isFailure(answer)) return answer.failure._tag === "HelloRefused" ? `refused: ${answer.failure.message}` : `hello failed: ${answer.failure.message}`;
       said = true;

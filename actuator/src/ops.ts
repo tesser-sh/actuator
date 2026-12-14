@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import * as ce from "@distilled.cloud/aws/cost-explorer";
 import type { Credentials } from "@distilled.cloud/aws/Credentials";
 import * as ec2 from "@distilled.cloud/aws/ec2";
@@ -23,12 +24,30 @@ import {
   volumeFilters,
   type Filter,
 } from "@tesser/protocol/actuator-fence";
-import { ActuatorRpcs, AwsUnanswered, FenceRefused, KnownAwsErrors, type ActuatorConfig, type AwsCredentials, type HostedConfig, type SelfHostConfig } from "@tesser/protocol/actuator-rpc";
+import {
+  ActuatorRpcs,
+  AwsUnanswered,
+  DeadlinePassed,
+  FenceRefused,
+  FLEET_HOST_TAG,
+  type AwsRefused,
+  KnownAwsErrors,
+  OPS,
+  type RateLimited,
+  type ActuatorConfig,
+  type ActuatorOp,
+  type AwsActuatorConfig,
+  type AwsCredentials,
+  type AzureActuatorConfig,
+  type HostedConfig,
+  type SelfHostConfig,
+} from "@tesser/protocol/actuator-rpc";
 import { chunkKey, chunkPrefix } from "@tesser/protocol/store";
 import { Clock, Effect, Redacted, Semaphore } from "effect";
 import type { HttpClient } from "effect/http";
 import type { Rpc, RpcGroup } from "effect/rpc";
 import { aws, awsCode, onCode, plain, tagList, tagsOf } from "./aws.ts";
+import { azureIdentity, makeAzure } from "./azure.ts";
 import type { Guard } from "./guard.ts";
 
 type Payload<T extends RpcGroup.Rpcs<typeof ActuatorRpcs>["_tag"]> = Rpc.Payload<Extract<RpcGroup.Rpcs<typeof ActuatorRpcs>, { readonly _tag: T }>>;
@@ -46,6 +65,14 @@ const MODIFICATION_STATES = new Set(["modifying", "optimizing", "completed", "fa
 const HIBERNATE_REFUSED = ["UnsupportedHibernationConfiguration", "UnsupportedOperation"];
 const HIBERNATE_NOT_READY = "not_ready";
 const PROBE_CHUNK = "0".repeat(64);
+
+const unsettled =
+  (action: string, why?: string) =>
+  (e: AwsRefused | AwsUnanswered): AwsUnanswered =>
+    new AwsUnanswered({ service: "ec2", action, message: [why, e._tag === "AwsRefused" ? `${e.code}: ${e.message}` : e.message].filter(Boolean).join(": ").slice(0, 1000) });
+
+const inTime = (sendBefore: number | undefined) =>
+  sendBefore === undefined ? Effect.void : Effect.flatMap(Clock.currentTimeMillis, (at) => (at < sendBefore ? Effect.void : Effect.fail(new DeadlinePassed({ sendBefore, at }))));
 
 const member = <T extends string>(set: ReadonlySet<T>, v: string | undefined): v is T => v !== undefined && (set as ReadonlySet<string>).has(v);
 const filters = (list: readonly Filter[]) => list.map((f) => ({ Name: f.Name, Values: [...f.Values] }));
@@ -115,7 +142,7 @@ const describeInstances = Effect.fn("Ops.describeInstances")(function* (request:
   return out.slice(0, limit);
 });
 
-const boxLaunch = (config: ActuatorConfig, org: string, p: Payload<"RunBox">, hibernate: boolean): ec2.RunInstancesRequest => {
+const boxLaunch = (config: AwsActuatorConfig, org: string, p: Payload<"RunBox">, hibernate: boolean): ec2.RunInstancesRequest => {
   const ebs = (gb: number) => ({ VolumeSize: gb, VolumeType: "gp3" as const, ...(p.throughputMbps === null ? {} : { Throughput: p.throughputMbps }), DeleteOnTermination: true, Encrypted: true });
   const tags = tagList(launchTags(config, org, p.tags));
   return {
@@ -138,7 +165,7 @@ const boxLaunch = (config: ActuatorConfig, org: string, p: Payload<"RunBox">, hi
   };
 };
 
-const hostLaunch = (config: ActuatorConfig, org: string | null, p: Payload<"RunHost"> | Payload<"RunParent">): ec2.RunInstancesRequest => {
+const hostLaunch = (config: AwsActuatorConfig, org: string | null, p: Payload<"RunHost"> | Payload<"RunParent">): ec2.RunInstancesRequest => {
   const tags = tagList(launchTags(config, org, p.tags));
   return {
     ImageId: p.imageId,
@@ -175,7 +202,7 @@ const volumeRequest = (org: string, p: Payload<"CreateVolume">): ec2.CreateVolum
 });
 
 const dryCallFor =
-  (config: ActuatorConfig, home: string | null) =>
+  (config: AwsActuatorConfig, home: string | null) =>
   (m: Exclude<Mutation, { readonly _tag: "RunHost" | "RunParent" }>): Effect.Effect<unknown, unknown, AwsEnv> => {
     switch (m._tag) {
       case "RunBox":
@@ -203,7 +230,47 @@ const dryCallFor =
     }
   };
 
-export const makeOps = (config: ActuatorConfig, guard: Guard) =>
+const fencedOps = (guard: Guard, fence: "azure-only" | "not-on-azure") =>
+  Object.fromEntries(
+    (Object.keys(OPS) as ActuatorOp[]).map((op) => [
+      op,
+      (p: unknown) =>
+        guard.run(op, p, undefined, () =>
+          Effect.fail(new FenceRefused({ fence, message: fence === "azure-only" ? `${op} runs only on an Azure region's actuator` : `${op} does not run on an Azure region's actuator` })),
+        ),
+    ]),
+  ) as Record<ActuatorOp, (p: unknown) => Effect.Effect<never, FenceRefused | RateLimited>>;
+
+const stopping = (e: unknown) => {
+  const r = e as { _tag?: string; code?: string; message?: string };
+  return r._tag === "AwsRefused" && (r.code === "OperationNotAllowed" || r.code === "Conflict") && /deallocat|stopp|in progress|conflict/i.test(r.message ?? "");
+};
+
+const azureOps = (config: AzureActuatorConfig, guard: Guard) =>
+  ActuatorRpcs.toLayer(
+    Effect.gen(function* () {
+      const launching = yield* Semaphore.make(1);
+      const azure = makeAzure(config, azureIdentity(config));
+      return ActuatorRpcs.of({
+        ...fencedOps(guard, "not-on-azure"),
+        AzureRunHost: (p) => guard.run("AzureRunHost", p, null, () => Semaphore.withPermits(launching, 1)(azure.run(p))),
+        AzureHosts: (p) => guard.run("AzureHosts", p, null, () => azure.list(p.location, p.hostId, p.stage)),
+        AzureDeleteHost: (p) => guard.run("AzureDeleteHost", p, null, () => azure.remove(p.location, p.hostId)),
+        AzureStopHost: (p) => guard.run("AzureStopHost", p, null, () => Effect.asVoid(azure.power(p.location, p.hostId, "deallocate"))),
+        AzureStartHost: (p) =>
+          guard.run("AzureStartHost", p, null, () =>
+            azure.power(p.location, p.hostId, "start").pipe(
+              Effect.as("started" as const),
+              Effect.catchIf(stopping, () => Effect.succeed("not-yet" as const)),
+            ),
+          ),
+      });
+    }),
+  );
+
+export const makeOps = (config: ActuatorConfig, guard: Guard) => (config.kind === "azure" ? azureOps(config, guard) : awsOps(config, guard));
+
+const awsOps = (config: AwsActuatorConfig, guard: Guard) =>
   ActuatorRpcs.toLayer(
     Effect.gen(function* () {
       const launching = yield* Semaphore.make(1);
@@ -233,13 +300,14 @@ export const makeOps = (config: ActuatorConfig, guard: Guard) =>
         return ids.size;
       });
 
-      const launch = <A extends { readonly instanceId: string }, E, R>(org: string | null, body: Effect.Effect<A, E, R>) =>
+      const launch = <A extends { readonly instanceId: string }, E, R>(org: string | null, body: Effect.Effect<A, E, R>, recorded = false) =>
         Semaphore.withPermits(
           launching,
           1,
         )(
           Effect.gen(function* () {
-            yield* Effect.fromResult(launchAdmitted(config.limits, yield* live(org)));
+            const counted = live(org);
+            yield* Effect.fromResult(launchAdmitted(config.limits, yield* recorded ? Effect.mapError(counted, unsettled("DescribeInstances")) : counted));
             const out = yield* body;
             recent.set(out.instanceId, { org, at: yield* Clock.currentTimeMillis });
             return out;
@@ -265,17 +333,51 @@ export const makeOps = (config: ActuatorConfig, guard: Guard) =>
 
       const runHost = (op: "RunHost" | "RunParent", p: Payload<"RunHost"> | Payload<"RunParent">) =>
         guard.run(op, p, p.orgId, (org) =>
-          launch(
-            org,
-            Effect.gen(function* () {
-              const out = yield* ec2.runInstances(hostLaunch(config, org, p)).pipe(aws("ec2", "RunInstances", KnownAwsErrors[op]));
-              const i = yield* firstInstance("RunInstances", out);
-              return { instanceId: i.InstanceId };
-            }),
-          ),
+          Effect.gen(function* () {
+            const request = hostLaunch(config, org, p);
+            const execute = Effect.gen(function* () {
+              const out = yield* ec2.runInstances(request).pipe(aws("ec2", "RunInstances", KnownAwsErrors[op]));
+              const instance = yield* firstInstance("RunInstances", out);
+              return { instanceId: instance.InstanceId };
+            });
+            if (p.operation === undefined) return yield* launch(org, execute);
+            if (p.operation.token !== p.clientToken) return yield* new FenceRefused({ fence: "not-configured", message: "the recorded launch names another client token" });
+            const matches = yield* describeInstances({ Filters: [{ Name: "client-token", Values: [p.clientToken] }] }, 2).pipe(
+              aws("ec2", "DescribeInstances", KnownAwsErrors.None),
+              Effect.mapError(unsettled("DescribeInstances", "could not reconcile the launch token")),
+            );
+            const match = matches[0];
+            if (match !== undefined) {
+              const gone = match.State?.Name === "shutting-down" || match.State?.Name === "terminated";
+              const same = (seen: string | undefined, sent: string | undefined) => seen === sent || (gone && seen === undefined);
+              if (
+                matches.length !== 1 ||
+                !match.InstanceId ||
+                !same(match.SubnetId, request.SubnetId) ||
+                match.ImageId !== request.ImageId ||
+                match.InstanceType !== request.InstanceType ||
+                !same(match.IamInstanceProfile?.Arn, config.fleet.instanceProfileArn) ||
+                tagsOf(match.Tags)[FLEET_HOST_TAG] !== p.hostId
+              )
+                return yield* new AwsUnanswered({ service: "ec2", action: "DescribeInstances", message: "launch token has conflicting evidence" });
+              return { instanceId: match.InstanceId };
+            }
+            if (!isDeepStrictEqual(p.executor, config)) return yield* new FenceRefused({ fence: "not-configured", message: "the recorded launch names another executor configuration" });
+            const { sendBefore } = p.operation;
+            return yield* launch(
+              org,
+              Effect.gen(function* () {
+                if ((yield* Clock.currentTimeMillis) >= sendBefore)
+                  return yield* new AwsUnanswered({ service: "ec2", action: "RunInstances", message: "launch replay window closed; awaiting provider evidence" });
+                return yield* execute;
+              }),
+              true,
+            );
+          }),
         );
 
       return ActuatorRpcs.of({
+        ...fencedOps(guard, "azure-only"),
         RunBox: (p) =>
           guard.run("RunBox", p, p.orgId, (org) =>
             launch(
@@ -311,21 +413,24 @@ export const makeOps = (config: ActuatorConfig, guard: Guard) =>
                         : Effect.as(plainStop, { hibernating: false, refused: awsCode(e) }),
                     ),
                   );
-            return aws("ec2", "StopInstances", KnownAwsErrors.StopInstance)(stopped);
+            return Effect.andThen(inTime(p.sendBefore), aws("ec2", "StopInstances", KnownAwsErrors.StopInstance)(stopped));
           }),
 
         StartInstance: (p) =>
           guard.run("StartInstance", p, undefined, () =>
-            ec2.startInstances({ InstanceIds: [p.instanceId] }).pipe(
-              Effect.as("started" as const),
-              onCode(["IncorrectInstanceState"], (e) =>
-                ec2.describeInstances({ InstanceIds: [p.instanceId] }).pipe(
-                  Effect.map((out) => (out.Reservations ?? []).flatMap((r) => r.Instances ?? [])[0]?.State?.Name),
-                  Effect.orElseSucceed(() => undefined),
-                  Effect.flatMap((state) => (state === "shutting-down" || state === "terminated" ? Effect.fail(e) : Effect.succeed("not-yet" as const))),
+            Effect.andThen(
+              inTime(p.sendBefore),
+              ec2.startInstances({ InstanceIds: [p.instanceId] }).pipe(
+                Effect.as("started" as const),
+                onCode(["IncorrectInstanceState"], (e) =>
+                  ec2.describeInstances({ InstanceIds: [p.instanceId] }).pipe(
+                    Effect.map((out) => (out.Reservations ?? []).flatMap((r) => r.Instances ?? [])[0]?.State?.Name),
+                    Effect.orElseSucceed(() => undefined),
+                    Effect.flatMap((state) => (state === "shutting-down" || state === "terminated" ? Effect.fail(e) : Effect.succeed("not-yet" as const))),
+                  ),
                 ),
+                aws("ec2", "StartInstances", KnownAwsErrors.StartInstance),
               ),
-              aws("ec2", "StartInstances", KnownAwsErrors.StartInstance),
             ),
           ),
 
@@ -336,9 +441,12 @@ export const makeOps = (config: ActuatorConfig, guard: Guard) =>
           guard.run("TerminateInstances", p, undefined, () => {
             const terminate = (ids: string[]) => ec2.terminateInstances({ InstanceIds: ids, ...(p.skipOsShutdown === true ? { SkipOsShutdown: true } : {}) }).pipe(Effect.asVoid);
             const gone = onCode(["InvalidInstanceID.NotFound"], () => Effect.void);
-            return terminate([...p.instanceIds]).pipe(
-              onCode(["InvalidInstanceID.NotFound"], () => (p.instanceIds.length <= 1 ? Effect.void : Effect.forEach(p.instanceIds, (id) => gone(terminate([id])), { discard: true }))),
-              aws("ec2", "TerminateInstances", KnownAwsErrors.None),
+            return Effect.andThen(
+              inTime(p.sendBefore),
+              terminate([...p.instanceIds]).pipe(
+                onCode(["InvalidInstanceID.NotFound"], () => (p.instanceIds.length <= 1 ? Effect.void : Effect.forEach(p.instanceIds, (id) => gone(terminate([id])), { discard: true }))),
+                aws("ec2", "TerminateInstances", KnownAwsErrors.None),
+              ),
             );
           }),
 
@@ -391,9 +499,18 @@ export const makeOps = (config: ActuatorConfig, guard: Guard) =>
           guard.run("DescribeInstances", q, q.orgId, (org) => {
             const where = filters(instanceFilters(org, q));
             const request = q.instanceIds === undefined ? { Filters: where, MaxResults: MAX_LISTED } : { InstanceIds: [...q.instanceIds], Filters: where };
-            return describeInstances(request, MAX_LISTED).pipe(
+            return describeInstances(request, q.capacity ? MAX_LISTED + 1 : MAX_LISTED).pipe(
               aws("ec2", "DescribeInstances", KnownAwsErrors.DescribeInstances),
-              Effect.map((list) => list.flatMap(instanceOf)),
+              Effect.flatMap((list) =>
+                list.length > MAX_LISTED ? Effect.fail(new AwsUnanswered({ service: "ec2", action: "DescribeInstances", message: "fleet inventory exceeds the wire limit" })) : Effect.succeed(list),
+              ),
+              Effect.map((list) =>
+                list.flatMap((instance) =>
+                  instanceOf(instance).map((item) =>
+                    q.capacity ? { ...item, ...(instance.ClientToken ? { clientToken: instance.ClientToken } : {}), fleetProfile: config.fleet.instanceProfileArn } : item,
+                  ),
+                ),
+              ),
             );
           }),
 

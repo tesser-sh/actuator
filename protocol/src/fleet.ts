@@ -36,13 +36,21 @@ export function hostAddress(index: number): string {
 
 export const HOST_TOKEN_TTL_S = 60;
 
-export const FLEET_HOST_TYPES: Record<string, { vcpus: number; memoryMiB: number; awsCentsPerHour: number }> = {
-  "m8azn.metal-12xl": { vcpus: 48, memoryMiB: 192 * 1024, awsCentsPerHour: 495.504 },
-  "m8a.metal-24xl": { vcpus: 96, memoryMiB: 384 * 1024, awsCentsPerHour: 584.256 },
-  "m8a.metal-48xl": { vcpus: 192, memoryMiB: 768 * 1024, awsCentsPerHour: 1168.512 },
-  "r8a.metal-24xl": { vcpus: 96, memoryMiB: 768 * 1024, awsCentsPerHour: 766.848 },
-  "r8a.metal-48xl": { vcpus: 192, memoryMiB: 1536 * 1024, awsCentsPerHour: 1533.696 },
+export type HostCloud = "aws" | "azure";
+
+export const FLEET_HOST_TYPES: Record<string, { cloud: HostCloud; vcpus: number; memoryMiB: number; centsPerHour: number }> = {
+  "m8azn.metal-12xl": { cloud: "aws", vcpus: 48, memoryMiB: 192 * 1024, centsPerHour: 495.504 },
+  "m8a.metal-24xl": { cloud: "aws", vcpus: 96, memoryMiB: 384 * 1024, centsPerHour: 584.256 },
+  "m8a.metal-48xl": { cloud: "aws", vcpus: 192, memoryMiB: 768 * 1024, centsPerHour: 1168.512 },
+  "r8a.metal-24xl": { cloud: "aws", vcpus: 96, memoryMiB: 768 * 1024, centsPerHour: 766.848 },
+  "r8a.metal-48xl": { cloud: "aws", vcpus: 192, memoryMiB: 1536 * 1024, centsPerHour: 1533.696 },
+  Standard_F16ads_v7: { cloud: "azure", vcpus: 16, memoryMiB: 64 * 1024, centsPerHour: 137.2 },
+  Standard_F32ads_v7: { cloud: "azure", vcpus: 32, memoryMiB: 128 * 1024, centsPerHour: 274.4 },
+  Standard_F48ads_v7: { cloud: "azure", vcpus: 48, memoryMiB: 192 * 1024, centsPerHour: 411.6 },
+  Standard_F64ads_v7: { cloud: "azure", vcpus: 64, memoryMiB: 256 * 1024, centsPerHour: 548.8 },
 };
+
+export const hostTypesOn = (cloud: HostCloud): string[] => Object.keys(FLEET_HOST_TYPES).filter((type) => FLEET_HOST_TYPES[type]!.cloud === cloud);
 
 export const HOST_MIN_FREE_BYTES = 30 * 2 ** 30;
 
@@ -62,3 +70,15 @@ export function isDeviceFleet(fleetId: string | null): fleetId is string {
 
 export const HostdBuild = Schema.Struct({ version: Schema.String.check(Schema.isPattern(/^hostd-[0-9a-f]{12}$/)), sha256: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)) });
 export type HostdBuild = typeof HostdBuild.Type;
+const ImageHash = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+export const GuestImage = Schema.Struct({
+  id: Schema.String.check(Schema.isPattern(/^[a-z0-9-]{1,64}$/)),
+  root: ImageHash,
+  kernel: ImageHash,
+  bzImage: Schema.optionalKey(ImageHash),
+  dmInit: Schema.optionalKey(Schema.Boolean),
+  snapRoot: Schema.optionalKey(Schema.Boolean),
+});
+export type GuestImage = typeof GuestImage.Type;
+export const HostTarget = Schema.Struct({ hostd: HostdBuild, image: GuestImage });
+export type HostTarget = typeof HostTarget.Type;

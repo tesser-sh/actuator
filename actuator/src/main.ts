@@ -28,7 +28,10 @@ const datadog = (config: ActuatorConfig) => {
   const resource = {
     serviceName: "tesser-actuator",
     serviceVersion: VERSION,
-    attributes: { "deployment.environment.name": "prod", "cloud.provider": "aws", "cloud.account.id": config.accountId, "cloud.region": config.region },
+    attributes:
+      config.kind === "azure"
+        ? { "deployment.environment.name": "prod", "cloud.provider": "azure", "cloud.account.id": config.subscriptionId, "cloud.region": config.location }
+        : { "deployment.environment.name": "prod", "cloud.provider": "aws", "cloud.account.id": config.accountId, "cloud.region": config.region },
   };
   const headers = { "dd-api-key": key };
   return Layer.mergeAll(
@@ -37,18 +40,27 @@ const datadog = (config: ActuatorConfig) => {
   ).pipe(Layer.provide(Layer.mergeAll(OtlpSerialization.layerProtobuf, FetchHttpClient.layer)));
 };
 
-const serve = Effect.fn("Actuator.serve")(function* (config: ActuatorConfig, draining: Deferred.Deferred<void>) {
+const whoAmI = Effect.fn("Actuator.whoAmI")(function* (config: ActuatorConfig) {
+  if (config.kind === "azure") {
+    yield* Effect.log(`actuator ${VERSION} for tesser's Azure ${config.location} in subscription ${config.subscriptionId}`);
+    return undefined;
+  }
   const caller = yield* sts.getCallerIdentity({}).pipe(
     aws("sts", "GetCallerIdentity", KnownAwsErrors.None),
     Effect.mapError((e) => new StartFailed({ message: `GetCallerIdentity: ${e.message}` })),
   );
   if (caller.Account !== config.accountId) return yield* new StartFailed({ message: `this task runs in account ${caller.Account ?? "unknown"}, and its config says ${config.accountId}` });
   yield* Effect.log(`actuator ${VERSION} for ${config.kind === "selfHost" ? config.orgId : "tesser's hosted fleet"} in ${config.accountId} ${config.region} as ${caller.Arn ?? "unknown"}`);
+  return actuatorRoleArn(caller.Arn);
+});
+
+const serve = Effect.fn("Actuator.serve")(function* (config: ActuatorConfig, draining: Deferred.Deferred<void>) {
+  const role = yield* whoAmI(config);
   const audit = yield* makeAudit(stdout);
   const guard = yield* makeGuard(config, audit);
   const handlers = yield* Layer.build(makeOps(config, guard));
   yield* Effect.forkScoped(Effect.sleep(FLUSH_EVERY).pipe(Effect.andThen(Effect.flatMap(Clock.currentTimeMillis, audit.flush)), Effect.forever));
-  const link = yield* Effect.forkScoped(runLink({ config, version: VERSION, role: actuatorRoleArn(caller.Arn), guard, handlers, draining }));
+  const link = yield* Effect.forkScoped(runLink({ config, version: VERSION, ...(role === undefined ? {} : { role }), guard, handlers, draining }));
   yield* Deferred.await(draining);
   yield* Effect.log("draining");
   const settled = yield* Fiber.join(link).pipe(Effect.andThen(guard.idle), Effect.timeoutOption(DRAIN_LIMIT));
@@ -65,8 +77,10 @@ const program = Effect.gen(function* () {
     Effect.mapError((e) => new StartFailed({ message: `ACTUATOR_CONFIG: ${e.message}` })),
   );
   const region = process.env.AWS_REGION;
-  if (region !== undefined && region !== config.region) return yield* new StartFailed({ message: `this task runs in ${region}, and its config says ${config.region}` });
-  yield* serve(config, draining).pipe(Effect.provide(Layer.mergeAll(Credentials.fromContainerMetadata(), Region.of(config.region), retry, FetchHttpClient.layer, datadog(config))));
+  if (config.kind !== "azure" && region !== undefined && region !== config.region) return yield* new StartFailed({ message: `this task runs in ${region}, and its config says ${config.region}` });
+  yield* serve(config, draining).pipe(
+    Effect.provide(Layer.mergeAll(Credentials.fromContainerMetadata(), Region.of(config.kind === "azure" ? "us-east-1" : config.region), retry, FetchHttpClient.layer, datadog(config))),
+  );
 });
 
 const fiber = Effect.runFork(
